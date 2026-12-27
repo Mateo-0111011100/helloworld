@@ -1,56 +1,128 @@
 pipeline {
     agent any
 
-     stages {
+    options {
+        skipDefaultCheckout()
+    }
+
+    stages {
         stage('Get Code') {
             steps {
-                // Obtener código del repo
-                git 'https://github.com/anieto-unir/helloworld.git'
+                deleteDir()
+                git branch: 'master', url: 'https://github.com/Mateo-0111011100/helloworld.git'
+                sh 'ls -la'
+                echo "Workspace: ${WORKSPACE}"
             }
         }
 
-    stage('Build') {
-        steps {
-            echo 'Eyyyy, esto es Python. No hay que compilar nada!!!'
-	    echo WORKSPACE
-	    bat 'dir'
-        }
-    }
-
-    stage('Tests')
-    {
-        parallel {
-
-            stage('Unit') {
-                steps {
-                    catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
-                        bat '''
-                                set PYTHONPATH=%WORKSPACE%
-                                pytest --junitxml=result-unit.xml test\\unit
-                        '''
-                    }
-                }
+        stage('Build') {
+            steps {
+                echo 'Esto es Python, no hay nada que compilar.'
             }
-            
-            stage('Rest') {
-                steps {
-                    bat '''
-                        set FLASK_APP=app\\api.py
-                        set FLASK_ENV=development
-                        start flask run
-                        start java -jar C:\\Unir\\Ejercicios\\wiremock\\wiremock-jre8-standalone-2.28.0.jar --port 9090 --root-dir test\\wiremock
-                        set PYTHONPATH=%WORKSPACE%
-                        pytest --junitxml=result-rest.xml test\\rest
+        }
+
+        stage('Unit') {
+            steps {
+                catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                    sh '''
+                        export PYTHONPATH=$WORKSPACE
+                        python3 -m coverage run --branch --source=app --omit=app/__init__.py,app/api.py -m pytest --junitxml=result-unit.xml test/unit
                     '''
-                }    
-            }    
+                }
+                junit 'result-unit.xml'
+            }
+        }
+
+        stage('Rest') {
+            steps {
+                catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                    sh '''
+                        export PYTHONPATH=$WORKSPACE
+                        export FLASK_APP=app/api.py
+
+                        python3 -m flask run > flask.log 2>&1 &
+                        FLASK_PID=$!
+                        java -jar /opt/wiremock/wiremock-standalone.jar --port 9090 --root-dir test/wiremock > wiremock.log 2>&1 &
+                        WM_PID=$!
+                        trap "kill $FLASK_PID $WM_PID" EXIT
+
+                        for i in $(seq 1 30); do
+                            if curl -s -o /dev/null http://127.0.0.1:5000/ && curl -s -o /dev/null http://127.0.0.1:9090/__admin/mappings; then
+                                echo "Flask y WireMock listos tras $i segundos"
+                                break
+                            fi
+                            sleep 1
+                        done
+
+                        python3 -m pytest --junitxml=result-rest.xml test/rest
+                    '''
+                }
+                junit 'result-rest.xml'
+            }
+        }
+
+        stage('Static') {
+            steps {
+                sh 'python3 -m flake8 --exit-zero --format=pylint app > flake8.out'
+                recordIssues tools: [flake8(name: 'Flake8', pattern: 'flake8.out')],
+                    qualityGates: [
+                        [threshold: 8,  type: 'TOTAL', criticality: 'UNSTABLE'],
+                        [threshold: 10, type: 'TOTAL', criticality: 'FAILURE']
+                    ]
+            }
+        }
+
+        stage('Security') {
+            steps {
+                catchError(buildResult: 'SUCCESS', stageResult: 'SUCCESS') {
+                    sh '''
+                        python3 -m bandit -r . -f custom -o bandit.out \
+                            --msg-template "{abspath}:{line}: [{test_id}] {msg}"
+                    '''
+                }
+                recordIssues tools: [pyLint(name: 'Bandit', pattern: 'bandit.out')],
+                    qualityGates: [
+                        [threshold: 2, type: 'TOTAL', criticality: 'UNSTABLE'],
+                        [threshold: 4, type: 'TOTAL', criticality: 'FAILURE']
+                    ]
+            }
+        }
+
+        stage('Coverage') {
+            steps {
+                sh 'python3 -m coverage xml'
+                recordCoverage tools: [[parser: 'COBERTURA', pattern: 'coverage.xml']],
+                    qualityGates: [
+                        [threshold: 95.0, metric: 'LINE',   baseline: 'PROJECT', criticality: 'UNSTABLE'],
+                        [threshold: 85.0, metric: 'LINE',   baseline: 'PROJECT', criticality: 'FAILURE'],
+                        [threshold: 90.0, metric: 'BRANCH', baseline: 'PROJECT', criticality: 'UNSTABLE'],
+                        [threshold: 80.0, metric: 'BRANCH', baseline: 'PROJECT', criticality: 'FAILURE']
+                    ]
+            }
+        }
+
+        stage('Performance') {
+            steps {
+                sh '''
+                    export PYTHONPATH=$WORKSPACE
+                    export FLASK_APP=app/api.py
+
+                    python3 -m flask run > flask-perf.log 2>&1 &
+                    FLASK_PID=$!
+                    trap "kill $FLASK_PID" EXIT
+
+                    for i in $(seq 1 30); do
+                        if curl -s -o /dev/null http://127.0.0.1:5000/; then
+                            echo "Flask listo tras $i segundos"
+                            break
+                        fi
+                        sleep 1
+                    done
+
+                    /opt/jmeter/bin/jmeter -n -t test/jmeter/cp1.jmx -f -l flask.jtl -j jmeter.log
+                '''
+                perfReport sourceDataFiles: 'flask.jtl'
+            }
         }
     }
-    
-    stage ('Results') {
-        steps {
-            junit 'result*.xml'
-        }
-    }
-  }
 }
