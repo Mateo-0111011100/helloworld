@@ -1,0 +1,172 @@
+pipeline {
+    agent none
+
+    options {
+        skipDefaultCheckout()
+    }
+
+    stages {
+        stage('Get Code') {
+            agent { label 'built-in' }
+            steps {
+                deleteDir()
+                git branch: 'master', url: 'https://github.com/Mateo-0111011100/helloworld.git'
+                sh 'whoami; hostname; echo $WORKSPACE'
+                stash name: 'code', includes: '**'
+            }
+        }
+
+        stage('Build') {
+            agent { label 'built-in' }
+            steps {
+                sh 'whoami; hostname; echo $WORKSPACE'
+                echo 'Esto es Python, no hay nada que compilar.'
+            }
+            post { always { deleteDir() } }
+        }
+
+        stage('Tests') {
+            parallel {
+                stage('Unit') {
+                    agent { label 'agente1' }
+                    steps {
+                        deleteDir()
+                        unstash 'code'
+                        sh 'whoami; hostname; echo $WORKSPACE'
+                        catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                            sh '''
+                                export PYTHONPATH=$WORKSPACE
+                                python3 -m coverage run --branch --source=app --omit=app/__init__.py,app/api.py -m pytest --junitxml=result-unit.xml test/unit
+                                python3 -m coverage xml
+                            '''
+                        }
+                        junit 'result-unit.xml'
+                        stash name: 'coverage-report', includes: 'coverage.xml'
+                    }
+                    post { always { deleteDir() } }
+                }
+
+                stage('Rest') {
+                    agent { label 'agente2' }
+                    steps {
+                        deleteDir()
+                        unstash 'code'
+                        sh 'whoami; hostname; echo $WORKSPACE'
+                        catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                            sh '''
+                                export PYTHONPATH=$WORKSPACE
+                                export FLASK_APP=app/api.py
+
+                                python3 -m flask run > flask.log 2>&1 &
+                                FLASK_PID=$!
+                                java -jar /opt/wiremock/wiremock-standalone.jar --port 9090 --root-dir test/wiremock > wiremock.log 2>&1 &
+                                WM_PID=$!
+                                trap "kill $FLASK_PID $WM_PID" EXIT
+
+                                for i in $(seq 1 30); do
+                                    if curl -s -o /dev/null http://127.0.0.1:5000/ && curl -s -o /dev/null http://127.0.0.1:9090/__admin/mappings; then
+                                        echo "Flask y WireMock listos tras $i segundos"
+                                        break
+                                    fi
+                                    sleep 1
+                                done
+
+                                python3 -m pytest --junitxml=result-rest.xml test/rest
+                            '''
+                        }
+                        junit 'result-rest.xml'
+                    }
+                    post { always { deleteDir() } }
+                }
+
+                stage('Static') {
+                    agent { label 'agente1' }
+                    steps {
+                        deleteDir()
+                        unstash 'code'
+                        sh 'whoami; hostname; echo $WORKSPACE'
+                        sh 'python3 -m flake8 --exit-zero --format=pylint app > flake8.out'
+                        recordIssues tools: [flake8(name: 'Flake8', pattern: 'flake8.out')],
+                            qualityGates: [
+                                [threshold: 8,  type: 'TOTAL', criticality: 'UNSTABLE'],
+                                [threshold: 10, type: 'TOTAL', criticality: 'FAILURE']
+                            ]
+                    }
+                    post { always { deleteDir() } }
+                }
+
+                stage('Security') {
+                    agent { label 'built-in' }
+                    steps {
+                        deleteDir()
+                        unstash 'code'
+                        sh 'whoami; hostname; echo $WORKSPACE'
+                        catchError(buildResult: 'SUCCESS', stageResult: 'SUCCESS') {
+                            sh '''
+                                python3 -m bandit -r . -f custom -o bandit.out \
+                                    --msg-template "{abspath}:{line}: [{test_id}] {msg}"
+                            '''
+                        }
+                        recordIssues tools: [pyLint(name: 'Bandit', pattern: 'bandit.out')],
+                            qualityGates: [
+                                [threshold: 2, type: 'TOTAL', criticality: 'UNSTABLE'],
+                                [threshold: 4, type: 'TOTAL', criticality: 'FAILURE']
+                            ]
+                    }
+                    post { always { deleteDir() } }
+                }
+            }
+        }
+
+        stage('Reports') {
+            parallel {
+                stage('Coverage') {
+                    agent { label 'agente1' }
+                    steps {
+                        deleteDir()
+                        unstash 'code'
+                        unstash 'coverage-report'
+                        sh 'whoami; hostname; echo $WORKSPACE'
+                        recordCoverage tools: [[parser: 'COBERTURA', pattern: 'coverage.xml']],
+                            qualityGates: [
+                                [threshold: 95.0, metric: 'LINE',   baseline: 'PROJECT', criticality: 'UNSTABLE'],
+                                [threshold: 85.0, metric: 'LINE',   baseline: 'PROJECT', criticality: 'FAILURE'],
+                                [threshold: 90.0, metric: 'BRANCH', baseline: 'PROJECT', criticality: 'UNSTABLE'],
+                                [threshold: 80.0, metric: 'BRANCH', baseline: 'PROJECT', criticality: 'FAILURE']
+                            ]
+                    }
+                    post { always { deleteDir() } }
+                }
+
+                stage('Performance') {
+                    agent { label 'agente2' }
+                    steps {
+                        deleteDir()
+                        unstash 'code'
+                        sh 'whoami; hostname; echo $WORKSPACE'
+                        sh '''
+                            export PYTHONPATH=$WORKSPACE
+                            export FLASK_APP=app/api.py
+
+                            python3 -m flask run > flask-perf.log 2>&1 &
+                            FLASK_PID=$!
+                            trap "kill $FLASK_PID" EXIT
+
+                            for i in $(seq 1 30); do
+                                if curl -s -o /dev/null http://127.0.0.1:5000/; then
+                                    echo "Flask listo tras $i segundos"
+                                    break
+                                fi
+                                sleep 1
+                            done
+
+                            /opt/jmeter/bin/jmeter -n -t test/jmeter/cp1.jmx -f -l flask.jtl -j jmeter.log
+                        '''
+                        perfReport sourceDataFiles: 'flask.jtl'
+                    }
+                    post { always { deleteDir() } }
+                }
+            }
+        }
+    }
+}
