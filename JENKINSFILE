@@ -9,7 +9,7 @@ pipeline {
         stage('Get Code') {
             steps {
                 deleteDir()
-                git branch: 'master', url: 'https://github.com/Mateo-0111011100/helloworld.git'
+                checkout scm
                 sh 'ls -la'
                 echo "Workspace: ${WORKSPACE}"
             }
